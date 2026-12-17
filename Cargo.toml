@@ -1,0 +1,34 @@
+[package]
+name = "suyori-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Operator CLI for Suyori: declarative config validation, read-only OpsService inspection, and portable export archive verification."
+repository = "https://github.com/suyori-project/cli"
+homepage = "https://github.com/suyori-project/docs"
+keywords = ["suyori", "cli", "connectrpc", "validation", "ops"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "suyori"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+http = "1"
+jsonschema = { version = "0.45", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.10"
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd", default-features = false, features = ["json", "client"] }
+tar = "0.4"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+zstd = "0.13"
+
+[dev-dependencies]
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd", default-features = false, features = ["json", "client", "server"] }
+tempfile = "3"
