@@ -1,6 +1,10 @@
 //! Read-only ConnectRPC client and output formatting for `suyori.ops.v1.OpsService`.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use http::Uri;
+use http::header::{AUTHORIZATION, HeaderValue};
 use serde::Serialize;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
@@ -16,6 +20,7 @@ use suyori_contracts::suyori::ops::v1::{
     ListAllSyncConflictsRequest, ListPluginStatusesRequest, OpsServiceClient,
 };
 use suyori_contracts::suyori::plugin::v1::PluginCategory;
+use suyori_plugin_sdk::build_http_client;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -27,15 +32,70 @@ pub struct OpsClient<T> {
     client: OpsServiceClient<T>,
 }
 
+/// Read an optional Bearer authentication token from a local file path (or `file://` URI).
+///
+/// Trims surrounding whitespace and rejects empty files without ever including token contents in
+/// error messages.
+pub fn read_bearer_token_file(path: &Path) -> Result<String, CliError> {
+    let raw_display = path.to_string_lossy();
+    let fs_path: PathBuf = match raw_display.strip_prefix("file://") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    };
+    let contents = fs::read_to_string(&fs_path).map_err(|source| CliError::Io {
+        path: fs_path.clone(),
+        source,
+    })?;
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidBearerToken(format!(
+            "token file `{}` is empty",
+            fs_path.display()
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl OpsClient<HttpClient> {
-    /// Connect to a plaintext HTTP ConnectRPC `OpsService` endpoint (e.g. `http://127.0.0.1:9090`).
-    pub fn connect_plaintext(ops_url: &str) -> Result<Self, CliError> {
+    /// Connect to an `http://` or `https://` ConnectRPC `OpsService` endpoint with optional
+    /// `Authorization: Bearer <token>` authentication.
+    ///
+    /// Uses `rustls` backed by `aws-lc-rs` and Mozilla WebPKI roots when connecting over `https://`.
+    pub fn connect(ops_url: &str, bearer_token: Option<String>) -> Result<Self, CliError> {
         let base_uri = parse_ops_uri(ops_url)?;
-        let config = ClientConfig::new(base_uri).with_protocol(Protocol::Connect);
+        let transport =
+            build_http_client(&base_uri).map_err(|err| CliError::HttpClient(err.to_string()))?;
+        let mut config = ClientConfig::new(base_uri).with_protocol(Protocol::Connect);
+        if let Some(token) = bearer_token {
+            config = attach_bearer_header(config, &token)?;
+        }
         Ok(Self {
-            client: OpsServiceClient::new(HttpClient::plaintext(), config),
+            client: OpsServiceClient::new(transport, config),
         })
     }
+
+    /// Connect to an unauthenticated HTTP/HTTPS ConnectRPC `OpsService` endpoint.
+    ///
+    /// Thin wrapper around [`Self::connect`] preserved for compatibility with existing callers.
+    pub fn connect_plaintext(ops_url: &str) -> Result<Self, CliError> {
+        Self::connect(ops_url, None)
+    }
+}
+
+fn attach_bearer_header(config: ClientConfig, token: &str) -> Result<ClientConfig, CliError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidBearerToken(
+            "bearer token must not be empty".to_owned(),
+        ));
+    }
+    let mut header = HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
+        CliError::InvalidBearerToken(
+            "bearer token contains invalid HTTP header characters".to_owned(),
+        )
+    })?;
+    header.set_sensitive(true);
+    Ok(config.with_default_header(AUTHORIZATION, header))
 }
 
 impl OpsClient<ServiceTransport<ConnectRpcService<Router>>> {
@@ -572,8 +632,59 @@ mod tests {
         let uri = parse_ops_uri("http://127.0.0.1:9090/").expect("valid uri");
         assert_eq!(uri.to_string(), "http://127.0.0.1:9090/");
 
+        let https_uri = parse_ops_uri("https://ops.example.invalid:9090/").expect("valid https");
+        assert_eq!(https_uri.scheme_str(), Some("https"));
+
         assert!(parse_ops_uri("127.0.0.1:9090").is_err());
         assert!(parse_ops_uri("").is_err());
+    }
+
+    #[test]
+    fn ops_client_connect_supports_https_and_validates_bearer_tokens() {
+        OpsClient::connect(
+            "https://ops.example.invalid:9090",
+            Some("test-token-value".to_owned()),
+        )
+        .expect("https client with bearer token should initialize");
+
+        let bad_scheme = OpsClient::connect("ftp://ops.example.invalid:9090", None);
+        assert!(matches!(bad_scheme, Err(CliError::HttpClient(_))));
+
+        let empty_token = OpsClient::connect("http://127.0.0.1:9090", Some("   \n".to_owned()));
+        assert!(matches!(empty_token, Err(CliError::InvalidBearerToken(_))));
+
+        let secret_sentinel = "super-secret-value\ninjected";
+        let bad_header_err =
+            match OpsClient::connect("http://127.0.0.1:9090", Some(secret_sentinel.to_owned())) {
+                Ok(_) => panic!("control chars in bearer token must fail"),
+                Err(err) => err,
+            };
+        assert!(matches!(bad_header_err, CliError::InvalidBearerToken(_)));
+        assert!(!bad_header_err.to_string().contains("super-secret-value"));
+    }
+
+    #[test]
+    fn read_bearer_token_file_supports_plain_and_file_uri_and_rejects_empty() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tok_path = dir.path().join("ops.token");
+        std::fs::write(&tok_path, "  my-ops-bearer-token \n").expect("write token");
+
+        assert_eq!(
+            read_bearer_token_file(&tok_path).expect("plain path"),
+            "my-ops-bearer-token"
+        );
+        let file_uri_path = PathBuf::from(format!("file://{}", tok_path.display()));
+        assert_eq!(
+            read_bearer_token_file(&file_uri_path).expect("file uri path"),
+            "my-ops-bearer-token"
+        );
+
+        let empty_path = dir.path().join("empty.token");
+        std::fs::write(&empty_path, "  \n").expect("write empty");
+        assert!(matches!(
+            read_bearer_token_file(&empty_path),
+            Err(CliError::InvalidBearerToken(_))
+        ));
     }
 
     #[test]

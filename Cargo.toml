@@ -22,7 +22,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_norway = "0.9"
 sha2 = "0.10"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd", default-features = false, features = ["json", "client"] }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "c7f72816f6ce3ec745e1b253f5556c906921129f", default-features = false, features = ["json", "client", "tls"] }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "c7f72816f6ce3ec745e1b253f5556c906921129f" }
 tar = "0.4"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
@@ -30,5 +31,5 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 zstd = "0.13"
 
 [dev-dependencies]
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd", default-features = false, features = ["json", "client", "server"] }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "c7f72816f6ce3ec745e1b253f5556c906921129f", default-features = false, features = ["json", "client", "server", "tls"] }
 tempfile = "3"

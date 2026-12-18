@@ -13,7 +13,8 @@ use suyori_cli::{Cli, CliError, run};
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
 use suyori_contracts::connectrpc::{
-    Encodable, RequestContext, Response, Router, Server, ServiceRequest, ServiceResult,
+    ConnectError, Encodable, RequestContext, Response, Router, Server, ServiceRequest,
+    ServiceResult,
 };
 use suyori_contracts::suyori::api::v1::SyncConflict;
 use suyori_contracts::suyori::common::v1::{
@@ -265,6 +266,96 @@ fn server_config_ha_fail_fast_and_semantic_rules() {
     assert!(err.to_string().contains("schema["));
 }
 
+#[test]
+fn validates_new_m1_server_config_fields_and_rejects_invalid_uris() {
+    let extended_yaml = r#"
+apiVersion: suyori.io/v1
+kind: ServerConfig
+
+server:
+  public_listen: "0.0.0.0:8080"
+  ops_listen: "0.0.0.0:9090"
+  ha_mode: false
+  otel_endpoint: "https://otel.example.invalid:4318"
+  cors_allowed_origins:
+    - "https://app.suyori.example.invalid"
+    - "http://127.0.0.1:3000"
+  cookie_secure: true
+
+database:
+  postgres:
+    dsn_file: "file:///run/secrets/postgres/dsn"
+
+security:
+  token_encryption_key_file: "file:///run/secrets/security/kek"
+  session_signing_key_file: "file:///run/secrets/security/session-key"
+
+infrastructure:
+  event_bus:
+    backend: in_memory
+  client_transport:
+    backend: websocket_and_sse
+  distributed_cache:
+    backend: in_memory
+  presence_store:
+    backend: in_memory
+  outbox_queue:
+    backend: postgres
+  lease_coordinator:
+    backend: postgres
+
+identity:
+  default_provider_plugin_id: identity_oidc
+  provisioning_mode: scim_only
+  session_ttl_seconds: 86400
+  scim_bearer_token_file: "file:///run/secrets/security/scim-token"
+
+plugins:
+  - id: identity_oidc
+    endpoint: "https://plugins.suyori.example.invalid/plugins/identity_oidc"
+    categories: [identity]
+"#;
+    let report = validate_str(extended_yaml, ValidateKind::Server)
+        .expect("extended Milestone 1 ServerConfig fields must pass validation");
+    assert!(report.valid);
+    assert_eq!(report.kind, DocumentKind::ServerConfig);
+
+    // Invalid URI in cors_allowed_origins must fail Draft 2020-12 uri format validation.
+    let bad_cors_uri = extended_yaml.replace(
+        "\"https://app.suyori.example.invalid\"",
+        "\"not-a-valid-uri\"",
+    );
+    let err = validate_str(&bad_cors_uri, ValidateKind::Server)
+        .expect_err("invalid cors_allowed_origins URI must fail");
+    assert!(
+        err.to_string().contains("cors_allowed_origins"),
+        "expected cors_allowed_origins error, got: {err}"
+    );
+
+    // Invalid URI in plugin endpoint must fail uri format validation.
+    let bad_plugin_uri = extended_yaml.replace(
+        "\"https://plugins.suyori.example.invalid/plugins/identity_oidc\"",
+        "\"not a uri\"",
+    );
+    let err = validate_str(&bad_plugin_uri, ValidateKind::Server)
+        .expect_err("invalid plugin endpoint URI must fail");
+    assert!(
+        err.to_string().contains("endpoint"),
+        "expected endpoint error, got: {err}"
+    );
+
+    // Invalid provisioning_mode enum value must fail schema check.
+    let bad_mode = extended_yaml.replace("provisioning_mode: scim_only", "provisioning_mode: open");
+    assert!(validate_str(&bad_mode, ValidateKind::Server).is_err());
+
+    // Inline (non-file://) scim_bearer_token_file must fail secretFileUri check.
+    let bad_scim_secret = extended_yaml.replace(
+        "scim_bearer_token_file: \"file:///run/secrets/security/scim-token\"",
+        "scim_bearer_token_file: \"inline-token\"",
+    );
+    assert!(validate_str(&bad_scim_secret, ValidateKind::Server).is_err());
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -405,14 +496,47 @@ fn verifies_valid_export_archive_and_rejects_corrupted_variants() {
     assert!(err.to_string().contains("invalid JSON on line 1"));
 }
 
-struct MockOpsService;
+struct MockOpsService {
+    expected_bearer: Option<String>,
+}
+
+impl MockOpsService {
+    fn open() -> Self {
+        Self {
+            expected_bearer: None,
+        }
+    }
+
+    fn requiring_bearer(token: impl Into<String>) -> Self {
+        Self {
+            expected_bearer: Some(format!("Bearer {}", token.into())),
+        }
+    }
+
+    fn check_auth(&self, ctx: &RequestContext) -> Result<(), ConnectError> {
+        let Some(expected) = &self.expected_bearer else {
+            return Ok(());
+        };
+        let actual = ctx
+            .header(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if actual == Some(expected.as_str()) {
+            Ok(())
+        } else {
+            Err(ConnectError::unauthenticated(
+                "missing or invalid OpsService bearer token",
+            ))
+        }
+    }
+}
 
 impl OpsService for MockOpsService {
     async fn get_system_overview<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetSystemOverviewRequest>,
     ) -> ServiceResult<impl Encodable<GetSystemOverviewResponse> + Send + use<'a>> {
+        self.check_auth(&ctx)?;
         Ok(Response::new(GetSystemOverviewResponse {
             server_version: "0.1.0".to_owned(),
             contract_version: "v1".to_owned(),
@@ -435,9 +559,10 @@ impl OpsService for MockOpsService {
 
     async fn list_plugin_statuses<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, ListPluginStatusesRequest>,
     ) -> ServiceResult<impl Encodable<ListPluginStatusesResponse> + Send + use<'a>> {
+        self.check_auth(&ctx)?;
         Ok(Response::new(ListPluginStatusesResponse {
             plugins: vec![PluginStatusRecord {
                 manifest: MessageField::some(PluginManifest {
@@ -467,9 +592,10 @@ impl OpsService for MockOpsService {
 
     async fn get_infrastructure_status<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetInfrastructureStatusRequest>,
     ) -> ServiceResult<impl Encodable<GetInfrastructureStatusResponse> + Send + use<'a>> {
+        self.check_auth(&ctx)?;
         Ok(Response::new(GetInfrastructureStatusResponse {
             backends: vec![
                 InfrastructureBackendStatus {
@@ -503,9 +629,10 @@ impl OpsService for MockOpsService {
 
     async fn list_all_sync_conflicts<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, ListAllSyncConflictsRequest>,
     ) -> ServiceResult<impl Encodable<ListAllSyncConflictsResponse> + Send + use<'a>> {
+        self.check_auth(&ctx)?;
         Ok(Response::new(ListAllSyncConflictsResponse {
             conflicts: vec![SyncConflict {
                 conflict_id: "conf-001".to_owned(),
@@ -537,9 +664,10 @@ impl OpsService for MockOpsService {
 
     async fn get_effective_config<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetEffectiveConfigRequest>,
     ) -> ServiceResult<impl Encodable<GetEffectiveConfigResponse> + Send + use<'a>> {
+        self.check_auth(&ctx)?;
         Ok(Response::new(GetEffectiveConfigResponse {
             schema_version: "suyori.io/v1".to_owned(),
             config_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -567,7 +695,7 @@ impl OpsService for MockOpsService {
 
 #[tokio::test]
 async fn live_loopback_tcp_ops_commands_succeed() {
-    let router = OpsServiceExt::register(Arc::new(MockOpsService), Router::new());
+    let router = OpsServiceExt::register(Arc::new(MockOpsService::open()), Router::new());
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
     let bound = Server::bind(addr).await.expect("bind loopback");
     let local_addr = bound.local_addr().expect("local addr");
@@ -639,6 +767,123 @@ async fn live_loopback_tcp_ops_commands_succeed() {
     .expect("run config");
     assert!(config_text.contains("schema_version: suyori.io/v1"));
     assert!(config_text.contains("ha_mode: true"));
+
+    let _ = shutdown_tx.send(());
+    server_task.await.expect("server joined");
+}
+
+#[tokio::test]
+async fn live_loopback_tcp_ops_bearer_token_file_authentication() {
+    let expected_token = "suyori-ops-m1-bearer-token-value";
+    let router = OpsServiceExt::register(
+        Arc::new(MockOpsService::requiring_bearer(expected_token)),
+        Router::new(),
+    );
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+    let bound = Server::bind(addr).await.expect("bind loopback");
+    let local_addr = bound.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        bound
+            .serve_with_graceful_shutdown(router, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("serve authenticated ops");
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let valid_token_file = dir.path().join("valid.token");
+    fs::write(&valid_token_file, format!("{expected_token}\n")).expect("write valid token");
+    let wrong_token_file = dir.path().join("wrong.token");
+    fs::write(&wrong_token_file, "wrong-token\n").expect("write wrong token");
+
+    let ops_url = format!("http://{local_addr}");
+    let valid_path = valid_token_file.to_string_lossy().into_owned();
+    let wrong_path = wrong_token_file.to_string_lossy().into_owned();
+
+    // 1. Missing bearer token is rejected by OpsService.
+    let unauth_err = run(
+        Cli::try_parse_from(["suyori", "status", "--ops-url", &ops_url]).expect("parse status"),
+    )
+    .await
+    .expect_err("missing bearer token must fail");
+    assert!(
+        matches!(unauth_err, CliError::Rpc { .. }),
+        "expected RPC error, got {unauth_err:?}"
+    );
+
+    // 2. Wrong bearer token is rejected by OpsService.
+    let wrong_err = run(Cli::try_parse_from([
+        "suyori",
+        "status",
+        "--ops-url",
+        &ops_url,
+        "--bearer-token-file",
+        &wrong_path,
+    ])
+    .expect("parse status with wrong token"))
+    .await
+    .expect_err("wrong bearer token must fail");
+    assert!(
+        matches!(wrong_err, CliError::Rpc { .. }),
+        "expected RPC error, got {wrong_err:?}"
+    );
+
+    // 3. Valid --bearer-token-file authenticates status, plugins, conflicts, and config over TCP.
+    let status_out = run(Cli::try_parse_from([
+        "suyori",
+        "status",
+        "--ops-url",
+        &ops_url,
+        "--bearer-token-file",
+        &valid_path,
+    ])
+    .expect("parse authenticated status"))
+    .await
+    .expect("authenticated status succeeds");
+    assert!(status_out.contains("Suyori System Overview"));
+
+    let plugins_out = run(Cli::try_parse_from([
+        "suyori",
+        "plugins",
+        "--ops-url",
+        &ops_url,
+        "--bearer-token-file",
+        &valid_path,
+        "--json",
+    ])
+    .expect("parse authenticated plugins"))
+    .await
+    .expect("authenticated plugins succeeds");
+    assert!(plugins_out.contains("metadata_primary"));
+
+    let conflicts_out = run(Cli::try_parse_from([
+        "suyori",
+        "conflicts",
+        "--ops-url",
+        &ops_url,
+        "--bearer-token-file",
+        &valid_path,
+    ])
+    .expect("parse authenticated conflicts"))
+    .await
+    .expect("authenticated conflicts succeeds");
+    assert!(conflicts_out.contains("conf-001"));
+
+    let config_out = run(Cli::try_parse_from([
+        "suyori",
+        "config",
+        "--ops-url",
+        &ops_url,
+        "--bearer-token-file",
+        &valid_path,
+    ])
+    .expect("parse authenticated config"))
+    .await
+    .expect("authenticated config succeeds");
+    assert!(config_out.contains("schema_version: suyori.io/v1"));
 
     let _ = shutdown_tx.send(());
     server_task.await.expect("server joined");
