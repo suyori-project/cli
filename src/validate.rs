@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::CliError;
 
+mod playback;
+
 const CONFIG_SCHEMA_JSON: &str = include_str!("../schemas/v1/config.schema.json");
 const CATALOG_BUNDLE_SCHEMA_JSON: &str = include_str!("../schemas/v1/catalog-bundle.schema.json");
 const SMART_VIEW_BUNDLE_SCHEMA_JSON: &str =
@@ -216,6 +218,8 @@ fn resolve_document_kind(doc: &Value, requested: ValidateKind) -> Result<Documen
 fn run_server_config_checks(doc: &Value, errors: &mut Vec<String>) {
     // 1. Reject duplicate plugin IDs.
     check_unique_item_ids(doc, "plugins", "plugin", errors);
+    check_unique_item_ids(doc, "client_variants", "client variant", errors);
+    playback::check_bindings(doc, errors);
 
     // 2. HA topology fail-fast checks.
     let ha_mode = doc
@@ -352,65 +356,4 @@ pub fn format_validation_human(report: &ValidationReport) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_unknown_or_missing_kind_in_auto_mode() {
-        let missing = "apiVersion: suyori.io/v1\n";
-        assert!(matches!(
-            validate_str(missing, ValidateKind::Auto),
-            Err(CliError::UnknownDocumentKind(_))
-        ));
-
-        let unknown = "apiVersion: suyori.io/v1\nkind: MysteryKind\n";
-        assert!(matches!(
-            validate_str(unknown, ValidateKind::Auto),
-            Err(CliError::UnknownDocumentKind(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_duplicate_smart_view_and_shelf_ids() {
-        let dup_views = r#"
-apiVersion: suyori.io/v1
-kind: SmartViewBundle
-views:
-  - id: dup_view
-    title: "First"
-    domain: anime
-    uses: [home]
-  - id: dup_view
-    title: "Second"
-    domain: anime
-    uses: [discovery]
-"#;
-        let err = validate_str(dup_views, ValidateKind::SmartView)
-            .expect_err("duplicate smart view id rejected");
-        assert!(
-            err.to_string()
-                .contains("duplicate smart view id 'dup_view'")
-        );
-
-        let dup_shelves = r#"
-apiVersion: suyori.io/v1
-kind: ShelfBundle
-policy:
-  allow_profile_overrides: false
-layouts:
-  - placement: home
-    shelves:
-      - id: same_shelf
-        title: "One"
-        source:
-          smart_view_ref: view_a
-      - id: same_shelf
-        title: "Two"
-        source:
-          catalog_ref: cat_a
-"#;
-        let err = validate_str(dup_shelves, ValidateKind::Shelf)
-            .expect_err("duplicate shelf id rejected");
-        assert!(err.to_string().contains("duplicate shelf id 'same_shelf'"));
-    }
-}
+mod tests;
