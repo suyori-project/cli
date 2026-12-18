@@ -60,6 +60,14 @@ pub enum CliError {
     #[error("invalid ops endpoint URL: {0}")]
     InvalidUri(String),
 
+    /// Failed configuring the HTTP/HTTPS ConnectRPC transport client.
+    #[error("failed initializing ops HTTP/TLS client: {0}")]
+    HttpClient(String),
+
+    /// Bearer token file was empty or contained invalid HTTP header characters.
+    #[error("invalid ops bearer token: {0}")]
+    InvalidBearerToken(String),
+
     /// ConnectRPC call against `OpsService` failed.
     #[error("OpsService RPC '{method}' failed: {message}")]
     Rpc {

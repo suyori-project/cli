@@ -34,9 +34,13 @@ pub struct Cli {
 /// Shared connection arguments for read-only `OpsService` commands.
 #[derive(Debug, Args)]
 pub struct OpsArgs {
-    /// Read-only OpsService ConnectRPC endpoint URL (e.g. `http://127.0.0.1:9090`).
+    /// Read-only OpsService ConnectRPC endpoint URL (`http://` or `https://`).
     #[arg(long, env = "SUYORI_OPS_URL")]
     pub ops_url: String,
+
+    /// Optional path to a file containing a Bearer token for authenticated `OpsService` endpoints.
+    #[arg(long, env = "SUYORI_OPS_BEARER_TOKEN_FILE")]
+    pub bearer_token_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON output instead of human-readable tables.
     #[arg(long)]
@@ -120,7 +124,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Commands::Status { ops } => {
-            let client = ops::OpsClient::connect_plaintext(&ops.ops_url)?;
+            let client = connect_ops(&ops)?;
             let status = client.get_status().await?;
             if ops.json {
                 Ok(serde_json::to_string_pretty(&status)?)
@@ -129,7 +133,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Commands::Plugins { ops } => {
-            let client = ops::OpsClient::connect_plaintext(&ops.ops_url)?;
+            let client = connect_ops(&ops)?;
             let plugins = client.list_plugins().await?;
             if ops.json {
                 Ok(serde_json::to_string_pretty(&plugins)?)
@@ -142,7 +146,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             page_size,
             page_token,
         } => {
-            let client = ops::OpsClient::connect_plaintext(&ops.ops_url)?;
+            let client = connect_ops(&ops)?;
             let conflicts = client.list_conflicts(page_size, page_token).await?;
             if ops.json {
                 Ok(serde_json::to_string_pretty(&conflicts)?)
@@ -151,7 +155,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Commands::Config { ops } => {
-            let client = ops::OpsClient::connect_plaintext(&ops.ops_url)?;
+            let client = connect_ops(&ops)?;
             let config = client.get_effective_config().await?;
             if ops.json {
                 Ok(serde_json::to_string_pretty(&config)?)
@@ -168,4 +172,15 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
     }
+}
+
+fn connect_ops(
+    ops: &OpsArgs,
+) -> Result<ops::OpsClient<suyori_contracts::connectrpc::client::HttpClient>, CliError> {
+    let bearer_token = ops
+        .bearer_token_file
+        .as_deref()
+        .map(ops::read_bearer_token_file)
+        .transpose()?;
+    ops::OpsClient::connect(&ops.ops_url, bearer_token)
 }
