@@ -61,7 +61,7 @@ pub struct ExportVerificationReport {
     pub exported_at: String,
     /// Server version recorded in the manifest.
     pub server_version: String,
-    /// Export scope (`profile` or `instance`).
+    /// Export scope (`profile`, `user` or `instance`).
     pub scope: String,
     /// Always `false` for valid portable export archives.
     pub includes_secrets: bool,
