@@ -152,6 +152,24 @@ layouts:
 "#;
 
 #[test]
+fn recognizes_smart_view_builtins_and_rejects_misspellings() {
+    let bundle = |builtin: &str| {
+        VALID_SMART_VIEW_BUNDLE_YAML
+            .replace("builtin: missed_sequels", &format!("builtin: {builtin}"))
+    };
+    for builtin in [
+        "next_up",
+        "missed_sequels",
+        "sequels_missed",
+        "plan_to_watch",
+    ] {
+        let report = validate_str(&bundle(builtin), ValidateKind::Auto).expect("known builtin");
+        assert_eq!(report.kind, DocumentKind::SmartViewBundle);
+    }
+    assert!(validate_str(&bundle("plan_to_wach"), ValidateKind::SmartView).is_err());
+}
+
+#[test]
 fn validates_server_catalog_smart_view_and_shelf_bundles() {
     let dir = TempDir::new().expect("tempdir");
 
