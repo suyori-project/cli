@@ -15,11 +15,15 @@ POSTGRES = (
 )
 CORE = os.environ.get(
     "CORE_IMAGE",
-    "ghcr.io/suyori-project/core@sha256:099193f7f6dc224f36ab15fe8ce4886cc821996f418f7fe540e11961d43d747f",
+    "ghcr.io/suyori-project/core@sha256:3b3874b6bc90764a5cd66e9f5e20ad6457b0fd3c0cd683e53d1e09a0c6ab03e6",
 )
 RUNNER = os.environ.get(
     "RUNNER_IMAGE",
     "ghcr.io/suyori-project/plugin-runner@sha256:e4347718635842b7a0552da6c280134720deec12a303247fcd9d946d20d6d0c9",
+)
+WEB = os.environ.get(
+    "WEB_IMAGE",
+    "ghcr.io/suyori-project/client-web@sha256:f73f9568443e84531f08d2c50101e27c2cbed2f002f13a2491ed37b1454e1e7f",
 )
 
 
@@ -115,7 +119,7 @@ class Stack:
     def __init__(self, engine):
         if engine not in ("docker", "podman"):
             raise ValueError("choose docker or podman")
-        for ref in (CORE, RUNNER):
+        for ref in (CORE, RUNNER, WEB):
             if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]+@sha256:[0-9a-f]{64}", ref):
                 raise ValueError("use pinned container digests")
         self.engine = engine
@@ -262,6 +266,8 @@ class Stack:
         )
         self.ready("runner:50051/healthz")
         self.core()
+        self.launch("web", "-e", "SUYORI_CORE_UPSTREAM=core:8080", WEB)
+        self.ready("web:8080/healthz")
 
     def wipe(self):
         # Both containers and PostgreSQL's anonymous data volume belong to
@@ -269,5 +275,8 @@ class Stack:
         self.run("rm", "-fv", self.name("core"), self.name("postgres"))
         self.postgres()
         self.core()
+        # Drop the gateway’s cached DNS entry for the old Core container.
+        self.run("restart", self.name("web"))
+        self.ready("web:8080/healthz")
         for table in ("profiles", "library_entries", "canonical_media", "user_sessions"):
             assert self.sql(f"SELECT count(*) FROM {table}") == "0"

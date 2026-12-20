@@ -1,4 +1,4 @@
-"""Isolated TLS terminator for Core and an upstream test peer for the real tracker."""
+"""Isolated TLS terminator for the Public gateway and Ops, plus an upstream test peer for the real tracker."""
 
 import hmac
 import http.client
@@ -6,6 +6,7 @@ import json
 import secrets
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -32,19 +33,39 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def body(self):
-        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= size <= MAX_BODY:
-                raise ValueError
-            return self.rfile.read(size)
-        raw = bytearray()
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            return self.chunks()
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= size <= MAX_BODY:
+            raise ValueError
+        return self.rfile.read(size)
+
+    def chunks(self):
+        remaining = MAX_BODY
+        hold = Path("/tmp/hold-import")
         while True:
             size = int(self.rfile.readline(128), 16)
-            if not 0 <= size <= MAX_BODY - len(raw):
+            if not 0 <= size <= remaining:
                 raise ValueError
             if not size:
-                return bytes(raw)
-            raw.extend(self.rfile.read(size))
+                if self.rfile.read(2) != b"\r\n":
+                    raise ValueError
+                return
+            # Stop before the end of one large import so the driver can
+            # expire a session while the gateway is forwarding the upload.
+            if (
+                self.path.endswith("/ImportUserData")
+                and MAX_BODY - remaining >= 1024 * 1024
+                and hold.exists()
+            ):
+                Path("/tmp/import-held").touch()
+                deadline = time.monotonic() + 25
+                while hold.exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError
+                    time.sleep(0.05)
+            remaining -= size
+            yield self.rfile.read(size)
             if self.rfile.read(2) != b"\r\n":
                 raise ValueError
 
@@ -68,8 +89,10 @@ class Proxy(Handler):
                 return self.reply(404, b"")
             # Core itself must validate the session, including negative tests.
             headers["Authorization"] = access
-        connection = http.client.HTTPConnection("core", 9090 if ops else 8080, timeout=45)
+        upstream = "core:9090" if ops else "web:8080"
+        connection = http.client.HTTPConnection(upstream, timeout=45)
         try:
+            # http.client keeps streamed uploads chunked when given an iterator.
             connection.request("POST", self.path, self.body(), headers)
             response = connection.getresponse()
             data = response.read(MAX_BODY + 1)
@@ -89,7 +112,8 @@ class Provider(Handler):
         def send(data):
             self.reply(200, json.dumps(data).encode())
 
-        body = json.loads(self.body())
+        payload = self.body()
+        body = json.loads(payload if isinstance(payload, bytes) else b"".join(payload))
         if self.path == "/token":
             if (
                 body.get("client_secret") != (FILES / "client_secret").read_text()

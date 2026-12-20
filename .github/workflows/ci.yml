@@ -18,7 +18,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Exercise the CLI against Core, the plugin runner and PostgreSQL
+      - name: Run CLI TLS checks with client-web, Core, the plugin runner and PostgreSQL
         run: bash tests/container/run.sh
 
   hygiene:
