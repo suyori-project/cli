@@ -4,12 +4,14 @@ import hashlib
 import json
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from runtime import Stack, wait_for
 
 OWNER, GUEST, MAIN, EXTRA, FOREIGN, MEDIA, EPISODE = [str(uuid.uuid4()) for _ in range(7)]
 FULL, SINGLE = "/tmp/user.tar.zst", "/tmp/profile.tar.zst"
 CA = "file:///run/edge/ca.crt"
+BULK_NOTES = 512
 
 
 def checkpoint(text):
@@ -83,7 +85,7 @@ class Checks(Stack):
             raise AssertionError(f"unexpected {first} exit status {result.returncode}")
         if not success:
             assert not result.stdout and result.stderr
-            return
+            return result.stderr
         assert not result.stderr
         return result.stdout.decode() if text else json.loads(result.stdout)
 
@@ -134,13 +136,40 @@ class Checks(Stack):
         assert self.execute("cat", "/tmp/pulls").stdout.count(b"pull") > polls
         checkpoint("read-only sync status, owner-only TLS sync trigger and observed provider pull")
 
+    def check_notes(self):
+        assert self.sql(f"SELECT length(notes) FROM library_entries WHERE profile_id='{MAIN}'") == "160000"
+        assert self.sql(
+            f"SELECT count(DISTINCT notes) FROM library_entries WHERE profile_id='{EXTRA}'"
+        ) == str(BULK_NOTES)
+
     def export_archives(self):
+        # Independent high-entropy notes keep the compressed archive well over
+        # the default gateway request limit. Keep the single-profile case small.
+        self.sql(f"""
+            WITH titles AS (
+                INSERT INTO canonical_media(canonical_id,domain,primary_title)
+                SELECT gen_random_uuid(),'movie','Archive film ' || n
+                FROM generate_series(1,{BULK_NOTES}) AS n RETURNING canonical_id
+            )
+            INSERT INTO library_entries(profile_id,canonical_media_id,status,notes)
+            SELECT '{EXTRA}',canonical_id,'plan_to_watch',
+                string_agg(replace(gen_random_uuid()::text,'-',''),'')
+            FROM titles CROSS JOIN generate_series(1,320)
+            GROUP BY canonical_id;
+        """)
+        self.check_notes()
         report = self.cli("export", "--output", FULL)
         assert report["scope"] == "user" and report["includes_secrets"] is False
         assert self.execute("stat", "-c", "%a", FULL).stdout.strip() == b"600"
-        assert int(self.execute("stat", "-c", "%s", FULL).stdout) > 65536
+        size = int(self.execute("stat", "-c", "%s", FULL).stdout)
+        assert size > 2 * 1024 * 1024
         assert len(report["streams"]) == 7
-        checkpoint("multi-chunk user export over authenticated TLS")
+        counts = {row["record_type"]: row["record_count"] for row in report["streams"]}
+        assert counts["library_entries"] == BULK_NOTES + 1
+        checkpoint(
+            f"multi-chunk user export over authenticated TLS through client-web "
+            f"({size} compressed bytes, {BULK_NOTES + 1} notes)"
+        )
         assert self.cli("verify-export", FULL) == report
         single = self.cli("export", "--output", SINGLE, "--profile-id", MAIN)
         assert single["scope"] == "profile" and self.cli("verify-export", SINGLE) == single
@@ -172,6 +201,34 @@ class Checks(Stack):
             "invalid TLS trust, bad credentials, corrupt archives, truncated streams, foreign profiles and overwrite refused"
         )
 
+    def expired_session(self):
+        # Leave missing rows that an accepted archive would visibly restore.
+        missing = f"FROM library_entries WHERE profile_id='{EXTRA}'"
+        self.sql(f"DELETE {missing}")
+        self.execute("touch", "/tmp/hold-import")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            upload = pool.submit(self.cli, "import", "--input", FULL, success=False)
+            try:
+                wait_for(
+                    lambda: (
+                        upload.done()
+                        or self.execute("test", "-e", "/tmp/import-held", check=False).returncode == 0
+                    ),
+                    "a chunked import through client-web",
+                )
+                assert not upload.done()
+                self.sql(
+                    f"UPDATE user_sessions SET expires_at=now()-interval '1 second' WHERE user_id='{OWNER}'"
+                )
+            finally:
+                self.execute("unlink", "/tmp/hold-import")
+            assert b"unauthenticated" in upload.result()
+        assert self.sql(f"SELECT count(*) {missing}") == "0"
+        rejected = "/tmp/expired.tar.zst"
+        assert b"unauthenticated" in self.cli("export", "--output", rejected, success=False)
+        self.execute("test", "!", "-e", rejected)
+        checkpoint("session expiry during upload through client-web blocked restore and subsequent export")
+
     def restore(self, total):
         credentials(self, OWNER, "owner", "family")
         receipt = self.cli("import", "--input", FULL, "--dry-run")
@@ -186,17 +243,22 @@ class Checks(Stack):
         assert actual == {**receipt, "dry_run": False}
         assert self.sql("SELECT count(*) FROM profiles") == "2"
         assert self.sql("SELECT count(*) FROM profile_tracker_links") == "0"
-        assert self.sql("SELECT length(notes) FROM library_entries") == "160000"
+        self.check_notes()
         self.cli("export", "--output", "/tmp/restored.tar.zst")
         self.execute("cmp", FULL, "/tmp/restored.tar.zst")
         checkpoint("actual restore into fresh PostgreSQL and byte-identical re-export")
         self.run("restart", self.name("core"))
         self.ready("core:8080/readyz")
+        self.run("restart", self.name("web"))
+        self.ready("web:8080/healthz")
         again = self.cli("import", "--input", FULL)
         assert (
             again["inserted_records"] == again["updated_records"] == 0 and again["skipped_records"] == total
         )
-        checkpoint("idempotent replay after Core restart skipped every restored record")
+        self.check_notes()
+        checkpoint(
+            "idempotent replay after Core restart skipped every restored record through restarted client-web"
+        )
 
         credentials(self, GUEST, "guest", "member")
         self.sql(
@@ -227,6 +289,7 @@ if __name__ == "__main__":
         stack.operations()
         count = stack.export_archives()
         stack.failure_cases()
+        stack.expired_session()
         stack.wipe()
         checkpoint("wiped the disposable PostgreSQL volume and confirmed the replacement is empty")
         stack.restore(count)

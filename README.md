@@ -99,6 +99,8 @@ cargo deny check
 bash tests/container/run.sh
 ```
 
-The wire suite uses Python 3, OpenSSL and Docker, or pass `podman` as the final argument. It builds the CLI, uses an isolated TLS gateway to real Core listeners and runs the published tracker plugin against a local test provider. A disposable PostgreSQL volume is replaced during the restore check. Override the pinned Core and runner images with `CORE_IMAGE` and `RUNNER_IMAGE` using full image names and SHA-256 digests.
+The wire suite uses Python 3, OpenSSL and Docker. Pass `podman` as the final argument to use Podman. It builds the CLI and routes Public API traffic through a test TLS terminator and the published client-web gateway to Core. A separate TLS listener protects the read-only Ops API. The plugin runner connects to a local test tracker.
+
+The suite transfers a compressed user archive larger than 2 MiB, checks session expiry during upload, replaces a disposable PostgreSQL volume, and compares the restored export byte for byte. It repeats the import after restarting Core and the gateway. To check a specific release, set `CORE_IMAGE`, `RUNNER_IMAGE` or `WEB_IMAGE` to a full image name with a SHA-256 digest.
 
 See the [operator guides](https://github.com/suyori-project/docs) and [contribution guidelines](https://github.com/suyori-project/.github/blob/main/CONTRIBUTING.md).
