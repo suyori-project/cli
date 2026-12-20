@@ -23,7 +23,7 @@ RUNNER = os.environ.get(
 )
 WEB = os.environ.get(
     "WEB_IMAGE",
-    "ghcr.io/suyori-project/client-web@sha256:f73f9568443e84531f08d2c50101e27c2cbed2f002f13a2491ed37b1454e1e7f",
+    "ghcr.io/suyori-project/client-web@sha256:00000f0a34ac0d0502ecbd0a5f83f17a8014fb12c66b23c858046c6f03ce1516",
 )
 
 
