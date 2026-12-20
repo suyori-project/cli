@@ -1,0 +1,11 @@
+*
+!Cargo.toml
+!Cargo.lock
+!schemas/
+!src/
+!tests/
+tests/*
+!tests/container/
+tests/container/*
+!tests/container/edge.py
+!tests/container/link.py

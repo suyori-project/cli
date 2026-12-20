@@ -57,23 +57,31 @@ pub enum CliError {
     },
 
     /// OpsService endpoint URI is invalid or missing scheme/host.
-    #[error("invalid ops endpoint URL: {0}")]
+    #[error("invalid endpoint URL: {0}")]
     InvalidUri(String),
 
     /// Failed configuring the HTTP/HTTPS ConnectRPC transport client.
-    #[error("failed initializing ops HTTP/TLS client: {0}")]
+    #[error("failed initializing HTTP/TLS client: {0}")]
     HttpClient(String),
 
     /// Bearer token file was empty or contained invalid HTTP header characters.
-    #[error("invalid ops bearer token: {0}")]
+    #[error("invalid bearer token: {0}")]
     InvalidBearerToken(String),
 
-    /// ConnectRPC call against `OpsService` failed.
-    #[error("OpsService RPC '{method}' failed: {message}")]
+    /// A local file is unsafe, unreadable or too large.
+    #[error("{0}")]
+    File(&'static str),
+
+    /// A transfer violated the v1 protocol or the archive does not match the request.
+    #[error("transfer failed: {0}")]
+    Transfer(&'static str),
+
+    /// An error reported by a ConnectRPC endpoint. Do not echo the remote message.
+    #[error("RPC '{method}' failed: {message}")]
     Rpc {
         /// RPC method name.
         method: &'static str,
-        /// Error detail returned by ConnectRPC.
+        /// Public ConnectRPC status code.
         message: String,
     },
 }

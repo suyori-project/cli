@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "Operator CLI for Suyori: declarative config validation, read-only OpsService inspection, and portable export archive verification."
+description = "Suyori operator CLI for configuration validation, diagnostics, library synchronization and portable transfers."
 repository = "https://github.com/suyori-project/cli"
 homepage = "https://github.com/suyori-project/docs"
 keywords = ["suyori", "cli", "connectrpc", "validation", "ops"]
@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 http = "1"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 jsonschema = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,11 +27,12 @@ sha2 = "0.10"
 suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43", default-features = false, features = ["json", "client", "tls"] }
 suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43" }
 tar = "0.4"
+tempfile = "3"
+uuid = { version = "1", default-features = false }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 zstd = "0.13"
 
 [dev-dependencies]
 suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43", default-features = false, features = ["json", "client", "server", "tls"] }
-tempfile = "3"
