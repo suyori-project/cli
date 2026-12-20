@@ -10,5 +10,16 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  portability:
+    name: TLS portability
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise the CLI against Core, the plugin runner and PostgreSQL
+        run: bash tests/container/run.sh
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

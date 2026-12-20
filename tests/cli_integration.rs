@@ -304,7 +304,7 @@ async fn live_loopback_tcp_ops_commands_succeed() {
 }
 
 #[tokio::test]
-async fn live_loopback_tcp_ops_bearer_token_file_authentication() {
+async fn plaintext_ops_refuses_to_transmit_even_valid_bearer_files() {
     let expected_token = "suyori-ops-m1-bearer-token-value";
     let router = OpsServiceExt::register(
         Arc::new(MockOpsService::requiring_bearer(expected_token)),
@@ -345,77 +345,31 @@ async fn live_loopback_tcp_ops_bearer_token_file_authentication() {
         "expected RPC error, got {unauth_err:?}"
     );
 
-    // 2. Wrong bearer token is rejected by OpsService.
-    let wrong_err = run(Cli::try_parse_from([
-        "suyori",
-        "status",
-        "--ops-url",
-        &ops_url,
-        "--bearer-token-file",
-        &wrong_path,
-    ])
-    .expect("parse status with wrong token"))
-    .await
-    .expect_err("wrong bearer token must fail");
-    assert!(
-        matches!(wrong_err, CliError::Rpc { .. }),
-        "expected RPC error, got {wrong_err:?}"
-    );
-
-    // 3. Valid --bearer-token-file authenticates status, plugins, conflicts, and config over TCP.
-    let status_out = run(Cli::try_parse_from([
-        "suyori",
-        "status",
-        "--ops-url",
-        &ops_url,
-        "--bearer-token-file",
-        &valid_path,
-    ])
-    .expect("parse authenticated status"))
-    .await
-    .expect("authenticated status succeeds");
-    assert!(status_out.contains("Suyori System Overview"));
-
-    let plugins_out = run(Cli::try_parse_from([
-        "suyori",
-        "plugins",
-        "--ops-url",
-        &ops_url,
-        "--bearer-token-file",
-        &valid_path,
-        "--json",
-    ])
-    .expect("parse authenticated plugins"))
-    .await
-    .expect("authenticated plugins succeeds");
-    assert!(plugins_out.contains("metadata_primary"));
-
-    let conflicts_out = run(Cli::try_parse_from([
-        "suyori",
-        "conflicts",
-        "--ops-url",
-        &ops_url,
-        "--bearer-token-file",
-        &valid_path,
-    ])
-    .expect("parse authenticated conflicts"))
-    .await
-    .expect("authenticated conflicts succeeds");
-    assert!(conflicts_out.contains("conf-001"));
-
-    let config_out = run(Cli::try_parse_from([
-        "suyori",
-        "config",
-        "--ops-url",
-        &ops_url,
-        "--bearer-token-file",
-        &valid_path,
-    ])
-    .expect("parse authenticated config"))
-    .await
-    .expect("authenticated config succeeds");
-    assert!(config_out.contains("schema_version: suyori.io/v1"));
-
+    // Both correct and incorrect credentials must stay off plaintext links.
+    // Successful authentication and rejection are covered over real TLS in
+    // tests/container, for every operator command.
+    for file in [wrong_path, valid_path] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("private file");
+        }
+        for command in ["status", "plugins", "conflicts", "config", "sync", "traces"] {
+            let error = run(Cli::try_parse_from([
+                "suyori",
+                command,
+                "--ops-url",
+                &ops_url,
+                "--bearer-token-file",
+                &file,
+            ])
+            .expect("parse command"))
+            .await
+            .expect_err("plaintext credential must fail");
+            assert!(matches!(error, CliError::HttpClient(_)));
+            assert!(!error.to_string().contains(expected_token));
+        }
+    }
     let _ = shutdown_tx.send(());
     server_task.await.expect("server joined");
 }

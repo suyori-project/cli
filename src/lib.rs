@@ -1,7 +1,7 @@
 //! Suyori operator CLI library (`suyori-cli`).
 //!
 //! Provides offline declarative configuration validation, read-only `OpsService` inspection, and
-//! portable `.tar.zst` export archive integrity verification.
+//! authenticated profile transfers and tracker synchronization.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -12,10 +12,14 @@ use clap::{Args, Parser, Subcommand};
 
 pub mod error;
 pub mod export;
+mod files;
 pub mod ops;
+mod public;
+mod transport;
 pub mod validate;
 
 pub use error::CliError;
+pub use public::{Direction, MergePolicy};
 pub use validate::ValidateKind;
 
 /// Top-level command-line interface for the `suyori` binary.
@@ -23,7 +27,7 @@ pub use validate::ValidateKind;
 #[command(
     name = "suyori",
     version,
-    about = "Suyori operator CLI: validate configs, inspect read-only OpsService, and verify export archives"
+    about = "Validate configuration, inspect operations and transfer personal libraries"
 )]
 pub struct Cli {
     /// Subcommand to execute.
@@ -35,16 +39,72 @@ pub struct Cli {
 #[derive(Debug, Args)]
 pub struct OpsArgs {
     /// Read-only OpsService ConnectRPC endpoint URL (`http://` or `https://`).
-    #[arg(long, env = "SUYORI_OPS_URL")]
+    #[arg(long, hide_env_values = true, env = "SUYORI_OPS_URL")]
     pub ops_url: String,
 
     /// Optional path to a file containing a Bearer token for authenticated `OpsService` endpoints.
-    #[arg(long, env = "SUYORI_OPS_BEARER_TOKEN_FILE")]
+    #[arg(long, hide_env_values = true, env = "SUYORI_OPS_BEARER_TOKEN_FILE")]
     pub bearer_token_file: Option<PathBuf>,
+
+    /// Trust this local PEM root bundle instead of the default TLS roots.
+    #[arg(long, hide_env_values = true, env = "SUYORI_OPS_CA_FILE")]
+    pub ca_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON output instead of human-readable tables.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Authenticated Public API options. Never accept a raw bearer value.
+#[derive(Debug, Args)]
+pub struct PublicArgs {
+    /// Public API HTTPS origin.
+    #[arg(long, hide_env_values = true, env = "SUYORI_API_URL")]
+    pub api_url: String,
+    /// Private file containing a session credential. A local file:// URI is accepted.
+    #[arg(long, hide_env_values = true, env = "SUYORI_BEARER_TOKEN_FILE")]
+    pub bearer_token_file: PathBuf,
+    /// Trust this local PEM root bundle instead of the default TLS roots.
+    #[arg(long, hide_env_values = true, env = "SUYORI_CA_FILE")]
+    pub ca_file: Option<PathBuf>,
+    /// Emit JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn profile(raw: &str) -> Result<String, &'static str> {
+    uuid::Uuid::parse_str(raw)
+        .ok()
+        .filter(|id| !id.is_nil() && raw.len() == 36)
+        .map(|id| id.to_string())
+        .ok_or("expected a nonempty profile UUID")
+}
+
+fn plugin(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err("expected a nonempty plugin ID");
+    }
+    Ok(raw.to_owned())
+}
+
+/// Explicit owner action, separate from the default read-only status.
+#[derive(Debug, Subcommand)]
+pub enum SyncAction {
+    /// Run a tracker sync through the authenticated Public API.
+    Trigger {
+        /// Public API connection.
+        #[command(flatten)]
+        public: PublicArgs,
+        /// Profile owned by the signed-in user.
+        #[arg(long, value_parser = profile)]
+        profile_id: String,
+        /// Limit synchronization to one linked plugin (default all linked trackers).
+        #[arg(long, value_parser = plugin)]
+        plugin_id: Option<String>,
+        /// Explicitly choose the direction of changes.
+        #[arg(long, value_enum)]
+        direction: Direction,
+    },
 }
 
 /// Supported `suyori` subcommands.
@@ -98,6 +158,59 @@ pub enum Commands {
         /// Ops endpoint and output formatting options.
         #[command(flatten)]
         ops: OpsArgs,
+    },
+
+    /// Download all owned profiles or a single profile to a new private archive.
+    Export {
+        /// Public API connection.
+        #[command(flatten)]
+        public: PublicArgs,
+        /// Restrict the export to one owned profile.
+        #[arg(long, value_parser = profile)]
+        profile_id: Option<String>,
+        /// New .tar.zst archive, never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+    },
+
+    /// Verify and import a user or profile archive.
+    Import {
+        /// Public API connection.
+        #[command(flatten)]
+        public: PublicArgs,
+        /// Existing portable .tar.zst archive.
+        #[arg(long)]
+        input: PathBuf,
+        /// Target an existing owned profile for a single-profile import.
+        #[arg(long, value_parser = profile)]
+        profile_id: Option<String>,
+        /// Preview projected counts without applying changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Resolve differences between existing and archived records.
+        #[arg(long, value_enum, default_value_t = MergePolicy::FailOnConflict)]
+        merge_policy: MergePolicy,
+    },
+
+    /// Read tracker queues via Ops, or use the explicit trigger subcommand.
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
+    Sync {
+        /// Read-only tracker status options.
+        #[command(flatten)]
+        ops: Option<OpsArgs>,
+        /// User-scoped synchronization.
+        #[command(subcommand)]
+        action: Option<SyncAction>,
+    },
+
+    /// Inspect the latest playback traces via Ops.
+    Traces {
+        /// Ops endpoint and formatting.
+        #[command(flatten)]
+        ops: OpsArgs,
+        /// Number of recent traces (1 to 100).
+        #[arg(long,alias="page-size",default_value_t=50,value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
     },
 
     /// Decompress and verify a portable `.tar.zst` export archive (manifest, SHA-256, and NDJSON record counts).
@@ -163,6 +276,46 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(ops::format_effective_config_human(&config))
             }
         }
+        Commands::Export {
+            public,
+            profile_id,
+            output,
+        } => {
+            let report = public::export(&public, profile_id, &output).await?;
+            render(
+                public.json,
+                &report,
+                export::format_export_verification_human,
+            )
+        }
+        Commands::Import {
+            public,
+            input,
+            profile_id,
+            dry_run,
+            merge_policy,
+        } => public::import(&public, &input, profile_id, dry_run, merge_policy).await,
+        Commands::Sync {
+            action:
+                Some(SyncAction::Trigger {
+                    public,
+                    profile_id,
+                    plugin_id,
+                    direction,
+                }),
+            ..
+        } => public::trigger(&public, profile_id, plugin_id, direction).await,
+        Commands::Sync { action: None, ops } => {
+            let ops = ops.ok_or_else(|| {
+                CliError::InvalidUri("provide --ops-url for tracker status".to_owned())
+            })?;
+            let queues = connect_ops(&ops)?.queues().await?;
+            render(ops.json, &queues, ops::format_queues)
+        }
+        Commands::Traces { ops, limit } => {
+            let traces = connect_ops(&ops)?.traces(limit).await?;
+            render(ops.json, &traces, ops::format_traces)
+        }
         Commands::VerifyExport { archive, json } => {
             let report = export::verify_export_archive(&archive)?;
             if json {
@@ -182,5 +335,21 @@ fn connect_ops(
         .as_deref()
         .map(ops::read_bearer_token_file)
         .transpose()?;
-    ops::OpsClient::connect(&ops.ops_url, bearer_token)
+    ops::OpsClient::with_ca(
+        &ops.ops_url,
+        bearer_token.as_deref(),
+        ops.ca_file.as_deref(),
+    )
+}
+
+fn render<T: serde::Serialize>(
+    json: bool,
+    value: &T,
+    human: fn(&T) -> String,
+) -> Result<String, CliError> {
+    if json {
+        Ok(serde_json::to_string_pretty(value)?)
+    } else {
+        Ok(human(value))
+    }
 }

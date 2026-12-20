@@ -1,0 +1,39 @@
+apiVersion: suyori.io/v1
+kind: ServerConfig
+server:
+  public_listen: "0.0.0.0:8080"
+  ops_listen: "0.0.0.0:9090"
+  cors_allowed_origins: ["https://edge:8443"]
+  ha_mode: true
+  hot_reload: false
+database:
+  postgres:
+    dsn_file: file:///run/core/postgres_dsn
+    tls_mode: verify-full
+security:
+  token_encryption_key_file: file:///run/core/kek
+  session_signing_key_file: file:///run/core/key
+infrastructure:
+  event_bus: { backend: postgres }
+  client_transport: { backend: websocket_and_sse }
+  distributed_cache: { backend: postgres }
+  presence_store: { backend: postgres }
+  outbox_queue: { backend: postgres }
+  lease_coordinator: { backend: postgres }
+identity:
+  self_service_tracker_oauth: true
+  rbac:
+    roles:
+      family: {multi_profile: true, max_profiles: 3}
+      member: {multi_profile: false, max_profiles: 1}
+plugins:
+  - id: library_anilist
+    endpoint: http://runner:50051/plugins/library_anilist
+    categories: [library]
+    timeout_ms: 5000
+library_sync:
+  poll_interval_seconds: 3600
+  trackers:
+    - plugin_id: library_anilist
+      sync_role: bidirectional
+      domains: [anime]

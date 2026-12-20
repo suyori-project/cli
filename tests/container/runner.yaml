@@ -1,0 +1,10 @@
+listen: "0.0.0.0:50051"
+plugins:
+  - kind: library_anilist
+    config:
+      graphql_url: http://edge:4000/tracker
+      oauth_authorize_url: https://edge:8443/authorize
+      oauth_token_url: http://edge:4000/token
+      oauth_client_id: "123"
+    secret_files:
+      oauth_client_secret: file:///run/client_secret

@@ -1,19 +1,33 @@
 //! Verification of portable Suyori `.tar.zst` NDJSON export archives.
-
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Component, Path};
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use std::{collections::BTreeSet, path::Path};
 
-use crate::CliError;
-use crate::validate::{EXPORT_MANIFEST_SCHEMA_JSON, validate_against_schema};
+use crate::{
+    CliError, files,
+    validate::{EXPORT_MANIFEST_SCHEMA_JSON, validate_against_schema},
+};
 
-#[derive(Debug, Deserialize)]
+mod archive;
+pub(crate) use archive::MAX_ARCHIVE;
+const STREAMS: [&str; 7] = [
+    "profiles",
+    "canonical_media_refs",
+    "library_entries",
+    "watched_episodes",
+    "playback_progress",
+    "custom_lists",
+    "playback_preferences",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportManifest {
+    #[serde(rename = "apiVersion")]
+    _api_version: String,
+    #[serde(rename = "kind")]
+    _kind: String,
     archive_id: String,
     exported_at: String,
     server_version: String,
@@ -22,19 +36,13 @@ struct ExportManifest {
     streams: Vec<ManifestStream>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestStream {
     path: String,
     record_type: String,
     record_count: u64,
     sha256: String,
-}
-
-#[derive(Debug)]
-struct ScannedStream {
-    sha256: String,
-    record_count: u64,
-    parse_error: Option<String>,
 }
 
 /// Verified metadata for a single NDJSON stream inside a portable export archive.
@@ -69,319 +77,165 @@ pub struct ExportVerificationReport {
     pub streams: Vec<VerifiedStream>,
 }
 
-/// Decompress and verify a Suyori `.tar.zst` export archive.
-///
-/// Enforces:
-/// 1. Archive path safety (no absolute paths, `..` traversal, symlinks, or duplicate entries).
-/// 2. Presence of `manifest.json` valid against `export-manifest.schema.json` with
-///    `includes_secrets: false`.
-/// 3. Exact SHA-256 digest, valid UTF-8 JSON-per-line syntax, and exact record count for every
-///    declared NDJSON stream, with no unexpected undeclared regular files.
+/// Verify a local archive. Older snapshots containing only a subset of the
+/// v1 record types can be inspected offline, but cannot be uploaded.
 pub fn verify_export_archive(path: &Path) -> Result<ExportVerificationReport, CliError> {
-    let file = File::open(path).map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let decoder = zstd::stream::read::Decoder::new(file).map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut archive = tar::Archive::new(decoder);
+    let bytes = read_archive(path)?;
+    verify(path, &bytes, Check::Offline)
+}
 
-    let mut errors = Vec::new();
-    let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut seen_entries = BTreeSet::new();
-    let mut scanned_streams: BTreeMap<String, ScannedStream> = BTreeMap::new();
+pub(crate) fn read_archive(path: &Path) -> Result<Vec<u8>, CliError> {
+    files::read(
+        path,
+        MAX_ARCHIVE,
+        false,
+        "archive must be a readable regular file of at most 34 MiB",
+    )
+}
 
-    let entries = archive.entries().map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+#[derive(Clone, Copy)]
+pub(crate) enum Check<'a> {
+    Offline,
+    Export(Option<&'a str>),
+    Import(Option<&'a str>),
+}
 
-    for entry_result in entries {
-        let mut entry = entry_result.map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let entry_path = entry
-            .path()
-            .map_err(|source| CliError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?
-            .into_owned();
-
-        let normalized = match normalize_archive_path(&entry_path) {
-            Ok(p) => p,
-            Err(msg) => {
-                errors.push(msg);
-                continue;
-            }
-        };
-
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            continue;
-        }
-        if !entry_type.is_file() {
-            errors.push(format!(
-                "unsupported non-regular archive entry '{normalized}' ({entry_type:?})"
-            ));
-            continue;
-        }
-        if !seen_entries.insert(normalized.clone()) {
-            errors.push(format!("duplicate archive entry '{normalized}'"));
-            continue;
-        }
-
-        if normalized == "manifest.json" {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|source| CliError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            manifest_bytes = Some(buf);
-        } else {
-            let scanned =
-                scan_ndjson_entry(&normalized, &mut entry).map_err(|source| CliError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            scanned_streams.insert(normalized, scanned);
-        }
+pub(crate) fn verify(
+    path: &Path,
+    bytes: &[u8],
+    check: Check<'_>,
+) -> Result<ExportVerificationReport, CliError> {
+    let invalid = |message: &str| CliError::ExportVerificationFailed {
+        path: path.to_owned(),
+        errors: vec![message.to_owned()],
+    };
+    let plain = archive::decompress(bytes).map_err(invalid)?;
+    let mut members = archive::members(&plain).map_err(invalid)?;
+    let raw = members
+        .remove("manifest.json")
+        .ok_or_else(|| invalid("missing manifest.json"))?;
+    // Deserialize from the original bytes so duplicate required fields are detected.
+    let manifest: ExportManifest =
+        serde_json::from_slice(raw).map_err(|_| invalid("invalid manifest.json"))?;
+    if manifest.includes_secrets {
+        return Err(invalid("includes_secrets must be false"));
     }
-
-    let Some(raw_manifest) = manifest_bytes else {
-        errors.push("missing required 'manifest.json' in archive".to_owned());
-        return Err(CliError::ExportVerificationFailed {
-            path: path.to_path_buf(),
-            errors,
-        });
-    };
-
-    let manifest_value: Value = match serde_json::from_slice(&raw_manifest) {
-        Ok(v) => v,
-        Err(err) => {
-            errors.push(format!("manifest.json is not valid JSON: {err}"));
-            return Err(CliError::ExportVerificationFailed {
-                path: path.to_path_buf(),
-                errors,
-            });
-        }
-    };
-
-    let schema_errors = validate_against_schema(
-        &manifest_value,
+    let doc: Value = serde_json::from_slice(raw).map_err(|_| invalid("invalid manifest.json"))?;
+    let errors = validate_against_schema(
+        &doc,
         "export-manifest.schema.json",
         EXPORT_MANIFEST_SCHEMA_JSON,
     )?;
-    errors.extend(schema_errors);
-
-    let manifest: ExportManifest = match serde_json::from_value(manifest_value) {
-        Ok(m) => m,
-        Err(err) => {
-            errors.push(format!("manifest.json structure mismatch: {err}"));
-            return Err(CliError::ExportVerificationFailed {
-                path: path.to_path_buf(),
-                errors,
-            });
-        }
+    if !errors.is_empty()
+        || !safe_label(&manifest.archive_id)
+        || manifest.archive_id.contains('+')
+        || !safe_label(&manifest.server_version)
+    {
+        return Err(invalid("manifest does not match the v1 export schema"));
+    }
+    if !matches!(check, Check::Offline)
+        && (manifest.streams.len() != STREAMS.len() || manifest.scope == "instance")
+    {
+        return Err(invalid(
+            "transfers require all seven streams in a user or profile archive",
+        ));
+    }
+    let expected_profile = match check {
+        Check::Export(Some(_)) | Check::Import(Some(_)) => Some(true),
+        Check::Export(None) => Some(false),
+        _ => None,
     };
-
-    if manifest.includes_secrets {
-        errors.push(
-            "manifest declares includes_secrets=true; portable exports must exclude secrets"
-                .to_owned(),
-        );
+    if expected_profile.is_some_and(|profile| profile != (manifest.scope == "profile")) {
+        return Err(invalid(
+            "archive scope does not match the requested operation",
+        ));
     }
 
-    let mut declared_paths = BTreeSet::new();
-    let mut verified_streams = Vec::with_capacity(manifest.streams.len());
-
-    for stream in &manifest.streams {
-        if !declared_paths.insert(stream.path.clone()) {
-            errors.push(format!(
-                "manifest declares duplicate stream path '{}'",
-                stream.path
-            ));
-            continue;
+    let mut streams = Vec::new();
+    let mut budget = 150_000usize;
+    let mut profiles = BTreeSet::new();
+    let mut references = BTreeSet::new();
+    for stream in manifest.streams {
+        if stream.path != format!("data/{}.ndjson", stream.record_type) {
+            return Err(invalid("record type does not match stream path"));
         }
-
-        let Some(scanned) = scanned_streams.get(&stream.path) else {
-            errors.push(format!(
-                "manifest stream '{}' is missing from archive",
-                stream.path
-            ));
-            continue;
-        };
-
-        if let Some(parse_err) = &scanned.parse_error {
-            errors.push(parse_err.clone());
+        let raw = members
+            .remove(&stream.path)
+            .ok_or_else(|| invalid("missing or duplicate stream"))?;
+        let sha256 = format!("{:x}", Sha256::digest(raw));
+        if sha256 != stream.sha256 {
+            return Err(invalid("SHA-256 mismatch"));
         }
-        if scanned.sha256 != stream.sha256 {
-            errors.push(format!(
-                "SHA-256 mismatch for '{}': manifest={} actual={}",
-                stream.path, stream.sha256, scanned.sha256
-            ));
+        let mut count = 0;
+        for line in raw.split_inclusive(|b| *b == b'\n') {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| invalid("more than 150,000 records"))?;
+            if !line.ends_with(b"\n") || line.len() > 256 * 1024 + 1 {
+                return Err(invalid("unterminated or oversized NDJSON line"));
+            }
+            count += 1;
+            let row: Value = serde_json::from_slice(line)
+                .map_err(|_| invalid(&format!("invalid JSON on line {count}")))?;
+            if !row.is_object() {
+                return Err(invalid("expected one JSON object per record"));
+            }
+            if !matches!(check, Check::Offline) && stream.record_type != "canonical_media_refs" {
+                let id = row
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| invalid("missing or invalid profile reference"))?;
+                if stream.record_type == "profiles" {
+                    if !profiles.insert(id) {
+                        return Err(invalid("duplicate profile"));
+                    }
+                } else {
+                    references.insert(id);
+                }
+            }
         }
-        if scanned.record_count != stream.record_count {
-            errors.push(format!(
-                "record_count mismatch for '{}': manifest={} actual={}",
-                stream.path, stream.record_count, scanned.record_count
-            ));
+        if stream.record_count != count {
+            return Err(invalid("record_count mismatch"));
         }
-
-        verified_streams.push(VerifiedStream {
-            path: stream.path.clone(),
-            record_type: stream.record_type.clone(),
-            record_count: scanned.record_count,
-            sha256: scanned.sha256.clone(),
+        streams.push(VerifiedStream {
+            path: stream.path,
+            record_type: stream.record_type,
+            record_count: count,
+            sha256,
         });
     }
-
-    for extra_path in scanned_streams.keys() {
-        if !declared_paths.contains(extra_path) {
-            errors.push(format!(
-                "undeclared file present in archive: '{extra_path}'"
-            ));
+    if !members.is_empty() {
+        return Err(invalid("undeclared file present in archive"));
+    }
+    if !matches!(check, Check::Offline) {
+        if !references.is_subset(&profiles) || (manifest.scope == "profile" && profiles.len() != 1)
+        {
+            return Err(invalid("profile references do not match archive scope"));
+        }
+        if let Check::Export(Some(id)) = check
+            && !profiles.iter().any(|p| p.to_string() == id)
+        {
+            return Err(invalid("server returned the wrong profile"));
         }
     }
-
-    if !errors.is_empty() {
-        return Err(CliError::ExportVerificationFailed {
-            path: path.to_path_buf(),
-            errors,
-        });
-    }
-
     Ok(ExportVerificationReport {
         path: path.display().to_string(),
         archive_id: manifest.archive_id,
         exported_at: manifest.exported_at,
         server_version: manifest.server_version,
         scope: manifest.scope,
-        includes_secrets: manifest.includes_secrets,
-        streams: verified_streams,
+        includes_secrets: false,
+        streams,
     })
 }
 
-fn normalize_archive_path(path: &Path) -> Result<String, String> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                let s = seg
-                    .to_str()
-                    .ok_or_else(|| format!("non-UTF-8 archive path '{}'", path.display()))?;
-                parts.push(s);
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "unsafe archive path '{}' (absolute paths and '..' are rejected)",
-                    path.display()
-                ));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err("empty archive entry path".to_owned());
-    }
-    Ok(parts.join("/"))
-}
-
-struct HashingReader<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.hasher.update(&buf[..n]);
-        }
-        Ok(n)
-    }
-}
-
-fn scan_ndjson_entry<R: Read>(stream_path: &str, reader: R) -> std::io::Result<ScannedStream> {
-    let hashing = HashingReader {
-        inner: reader,
-        hasher: Sha256::new(),
-    };
-    let mut buf_reader = BufReader::new(hashing);
-    let mut line_buf = Vec::new();
-    let mut record_count: u64 = 0;
-    let mut line_number: u64 = 0;
-    let mut parse_error: Option<String> = None;
-
-    loop {
-        line_buf.clear();
-        let bytes_read = buf_reader.read_until(b'\n', &mut line_buf)?;
-        if bytes_read == 0 {
-            break;
-        }
-        line_number += 1;
-
-        // Strip trailing \n and optional \r.
-        if line_buf.ends_with(b"\n") {
-            line_buf.pop();
-            if line_buf.ends_with(b"\r") {
-                line_buf.pop();
-            }
-        }
-
-        if line_buf.is_empty() {
-            if parse_error.is_none() {
-                parse_error = Some(format!(
-                    "stream '{stream_path}' contains blank line at line {line_number}"
-                ));
-            }
-            continue;
-        }
-
-        match std::str::from_utf8(&line_buf) {
-            Ok(line_str) => match serde_json::from_str::<Value>(line_str) {
-                Ok(_) => {
-                    record_count += 1;
-                }
-                Err(err) => {
-                    if parse_error.is_none() {
-                        parse_error = Some(format!(
-                            "stream '{stream_path}' invalid JSON on line {line_number}: {err}"
-                        ));
-                    }
-                }
-            },
-            Err(err) => {
-                if parse_error.is_none() {
-                    parse_error = Some(format!(
-                        "stream '{stream_path}' invalid UTF-8 on line {line_number}: {err}"
-                    ));
-                }
-            }
-        }
-    }
-
-    let digest = buf_reader.into_inner().hasher.finalize();
-    let sha256 = encode_hex_lower(&digest);
-
-    Ok(ScannedStream {
-        sha256,
-        record_count,
-        parse_error,
-    })
-}
-
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+fn safe_label(label: &str) -> bool {
+    label.len() <= 128
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
 }
 
 /// Render a human-readable export verification summary.
@@ -409,39 +263,4 @@ pub fn format_export_verification_human(report: &ExportVerificationReport) -> St
     }
 
     lines.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_relative_archive_paths_and_rejects_traversal() {
-        assert_eq!(
-            normalize_archive_path(Path::new("./manifest.json")).expect("relative ok"),
-            "manifest.json"
-        );
-        assert_eq!(
-            normalize_archive_path(Path::new("./data/profiles.ndjson")).expect("nested ok"),
-            "data/profiles.ndjson"
-        );
-        assert!(normalize_archive_path(Path::new("../escape.ndjson")).is_err());
-        assert!(normalize_archive_path(Path::new("/etc/passwd")).is_err());
-        assert!(normalize_archive_path(Path::new("data/../secret.ndjson")).is_err());
-    }
-
-    #[test]
-    fn scans_empty_and_multiline_ndjson_streams_accurately() {
-        let empty = scan_ndjson_entry("data/empty.ndjson", &b""[..]).expect("scan empty");
-        assert_eq!(empty.record_count, 0);
-        assert_eq!(
-            empty.sha256,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert!(empty.parse_error.is_none());
-
-        let with_blank = scan_ndjson_entry("data/blank.ndjson", &b"{\"a\":1}\n\n{\"a\":2}\n"[..])
-            .expect("scan blank");
-        assert!(with_blank.parse_error.is_some());
-    }
 }
