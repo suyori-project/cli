@@ -6,7 +6,7 @@ import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from runtime import Stack, wait_for
+from runtime import CORE, Stack, wait_for
 
 OWNER, GUEST, MAIN, EXTRA, FOREIGN, MEDIA, EPISODE = [str(uuid.uuid4()) for _ in range(7)]
 FULL, SINGLE = "/tmp/user.tar.zst", "/tmp/profile.tar.zst"
@@ -60,7 +60,7 @@ class Checks(Stack):
     def cli(self, *command, auth=None, trust=True, url=None, success=True, text=False):
         first = command[0]
         args = ["suyori", *command]
-        if first != "verify-export":
+        if first not in ("validate", "verify-export"):
             public = first in ("export", "import") or command[:2] == ("sync", "trigger")
             args.extend(
                 [
@@ -88,6 +88,31 @@ class Checks(Stack):
             return result.stderr
         assert not result.stderr
         return result.stdout.decode() if text else json.loads(result.stdout)
+
+    def validate_config(self):
+        # The healthy Core process started with the exact same valid document.
+        report = self.cli("validate", "/run/edge/server.yaml")
+        assert report["valid"] is True and report["kind"] == "ServerConfig"
+
+        # JSON Schema considers 100.0 integral, but Core requires integer notation.
+        error = self.cli("validate", "/run/edge/invalid.yaml", success=False)
+        assert b"discovery_cache_ttl_seconds" in error and b"integer notation" in error
+        rejected = self.run(
+            "run",
+            "--rm",
+            "--network=none",
+            "--read-only",
+            "-v",
+            f"{self.root}/edge/invalid.yaml:/run/config:ro",
+            CORE,
+            "--config",
+            "/run/config",
+            check=False,
+        )
+        output = rejected.stdout + rejected.stderr
+        assert rejected.returncode == 1 and b"failed loading config" in output
+        assert b"validation_marker" not in error + output
+        checkpoint("CLI and Core agree on discovery TTLs and omit the profile name from errors")
 
     def operations(self):
         assert len(self.cli("status")["backends"]) == 6
@@ -285,6 +310,7 @@ if __name__ == "__main__":
         raise SystemExit("Run the wire checks without Python optimization")
     with Checks(sys.argv[1]) as stack:
         stack.start()
+        stack.validate_config()
         seed(stack)
         stack.operations()
         count = stack.export_archives()

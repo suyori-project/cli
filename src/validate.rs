@@ -11,7 +11,11 @@ use serde_json::Value;
 
 use crate::CliError;
 
+mod integers;
 mod playback;
+mod schema;
+
+pub(crate) use schema::validate_against_schema;
 
 const CONFIG_SCHEMA_JSON: &str = include_str!("../schemas/v1/config.schema.json");
 const CATALOG_BUNDLE_SCHEMA_JSON: &str = include_str!("../schemas/v1/catalog-bundle.schema.json");
@@ -157,38 +161,6 @@ pub fn validate_str(raw: &str, requested_kind: ValidateKind) -> Result<Validatio
     })
 }
 
-/// Compile and run a Draft 2020-12 JSON Schema validator against `doc`.
-pub(crate) fn validate_against_schema(
-    doc: &Value,
-    schema_name: &'static str,
-    schema_raw: &str,
-) -> Result<Vec<String>, CliError> {
-    let schema_value: Value =
-        serde_json::from_str(schema_raw).map_err(|err| CliError::SchemaCompile {
-            schema: schema_name,
-            message: err.to_string(),
-        })?;
-
-    let validator = jsonschema::draft202012::options()
-        .should_validate_formats(true)
-        .build(&schema_value)
-        .map_err(|err| CliError::SchemaCompile {
-            schema: schema_name,
-            message: err.to_string(),
-        })?;
-
-    let mut errors: Vec<String> = validator
-        .iter_errors(doc)
-        .map(|err| {
-            let loc = err.instance_path().to_string();
-            let loc_display = if loc.is_empty() { "<root>" } else { &loc };
-            format!("schema[{loc_display}]: {err}")
-        })
-        .collect();
-    errors.sort();
-    Ok(errors)
-}
-
 fn resolve_document_kind(doc: &Value, requested: ValidateKind) -> Result<DocumentKind, CliError> {
     match requested {
         ValidateKind::Server => Ok(DocumentKind::ServerConfig),
@@ -207,9 +179,9 @@ fn resolve_document_kind(doc: &Value, requested: ValidateKind) -> Result<Documen
                 "CatalogBundle" => Ok(DocumentKind::CatalogBundle),
                 "SmartViewBundle" => Ok(DocumentKind::SmartViewBundle),
                 "ShelfBundle" => Ok(DocumentKind::ShelfBundle),
-                other => Err(CliError::UnknownDocumentKind(format!(
-                    "unsupported document kind '{other}' (expected ServerConfig, CatalogBundle, SmartViewBundle, or ShelfBundle)"
-                ))),
+                _ => Err(CliError::UnknownDocumentKind(
+                    "unsupported document kind (expected ServerConfig, CatalogBundle, SmartViewBundle, or ShelfBundle)".to_owned(),
+                )),
             }
         }
     }
@@ -219,6 +191,7 @@ fn run_server_config_checks(doc: &Value, errors: &mut Vec<String>) {
     // 1. Reject duplicate plugin IDs.
     check_unique_item_ids(doc, "plugins", "plugin", errors);
     check_unique_item_ids(doc, "client_variants", "client variant", errors);
+    integers::check(doc, errors);
     playback::check_bindings(doc, errors);
 
     // 2. HA topology fail-fast checks.
@@ -255,7 +228,7 @@ fn run_server_config_checks(doc: &Value, errors: &mut Vec<String>) {
                     .is_some_and(|ep| !ep.trim().is_empty());
                 if !has_endpoint {
                     errors.push(format!(
-                        "ha-topology: infrastructure.{subsystem} backend '{backend}' requires a non-empty 'endpoint'"
+                        "ha-topology: infrastructure.{subsystem} backend requires a non-empty 'endpoint'"
                     ));
                 }
             }
@@ -263,16 +236,23 @@ fn run_server_config_checks(doc: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn check_unique_item_ids(doc: &Value, array_field: &str, label: &str, errors: &mut Vec<String>) {
+fn check_unique_item_ids(
+    doc: &Value,
+    array_field: &'static str,
+    label: &'static str,
+    errors: &mut Vec<String>,
+) {
     let Some(items) = doc.get(array_field).and_then(Value::as_array) else {
         return;
     };
     let mut seen = BTreeSet::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         if let Some(id) = item.get("id").and_then(Value::as_str)
             && !seen.insert(id)
         {
-            errors.push(format!("semantic: duplicate {label} id '{id}'"));
+            errors.push(format!(
+                "semantic: {array_field}[{index}].id has a duplicate {label} id"
+            ));
         }
     }
 }
@@ -282,24 +262,24 @@ fn check_shelf_bundle_uniqueness(doc: &Value, errors: &mut Vec<String>) {
         return;
     };
     let mut seen_placements = BTreeSet::new();
-    for layout in layouts {
+    for (layout_index, layout) in layouts.iter().enumerate() {
         let placement = layout
             .get("placement")
             .and_then(Value::as_str)
             .unwrap_or("<unknown>");
         if !seen_placements.insert(placement) {
             errors.push(format!(
-                "semantic: duplicate shelf layout placement '{placement}'"
+                "semantic: layouts[{layout_index}].placement has a duplicate shelf layout placement"
             ));
         }
         if let Some(shelves) = layout.get("shelves").and_then(Value::as_array) {
             let mut seen_shelves = BTreeSet::new();
-            for shelf in shelves {
+            for (index, shelf) in shelves.iter().enumerate() {
                 if let Some(id) = shelf.get("id").and_then(Value::as_str)
                     && !seen_shelves.insert(id)
                 {
                     errors.push(format!(
-                        "semantic: duplicate shelf id '{id}' in placement '{placement}'"
+                        "semantic: layouts[{layout_index}].shelves[{index}].id has a duplicate shelf id"
                     ));
                 }
             }

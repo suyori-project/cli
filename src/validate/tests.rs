@@ -34,7 +34,7 @@ views:
         .expect_err("duplicate smart view id rejected");
     assert!(
         err.to_string()
-            .contains("duplicate smart view id 'dup_view'")
+            .contains("views[1].id has a duplicate smart view id")
     );
 
     let dup_shelves = r#"
@@ -56,5 +56,8 @@ layouts:
 "#;
     let err =
         validate_str(dup_shelves, ValidateKind::Shelf).expect_err("duplicate shelf id rejected");
-    assert!(err.to_string().contains("duplicate shelf id 'same_shelf'"));
+    assert!(
+        err.to_string()
+            .contains("layouts[0].shelves[1].id has a duplicate shelf id")
+    );
 }

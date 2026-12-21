@@ -161,12 +161,30 @@ fn recognizes_smart_view_builtins_and_rejects_misspellings() {
         "next_up",
         "missed_sequels",
         "sequels_missed",
+        "sequels_you_missed",
         "plan_to_watch",
     ] {
         let report = validate_str(&bundle(builtin), ValidateKind::Auto).expect("known builtin");
         assert_eq!(report.kind, DocumentKind::SmartViewBundle);
     }
-    assert!(validate_str(&bundle("plan_to_wach"), ValidateKind::SmartView).is_err());
+    for unknown in ["plan_to_wach", "sequels_you_miss", "airing_schedule"] {
+        assert!(validate_str(&bundle(unknown), ValidateKind::SmartView).is_err());
+    }
+}
+
+#[test]
+fn schedule_filters_use_declared_episode_predicates() {
+    let views = VALID_SMART_VIEW_BUNDLE_YAML.replace(
+        "builtin: continue_watching",
+        r#"builtin: next_up
+    filter:
+      all:
+        - {field: library.has_unwatched_aired_episodes, op: eq, value: true}
+        - {field: media.has_unaired_episodes, op: eq, value: true}"#,
+    );
+    validate_str(&views, ValidateKind::Auto).expect("ongoing series with aired episodes");
+    let unknown = views.replace("media.has_unaired_episodes", "media.airing_schedule");
+    assert!(validate_str(&unknown, ValidateKind::SmartView).is_err());
 }
 
 #[test]

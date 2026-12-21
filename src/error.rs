@@ -17,9 +17,9 @@ pub enum CliError {
         source: std::io::Error,
     },
 
-    /// YAML/JSON parsing error.
-    #[error("YAML parse error: {0}")]
-    Yaml(#[from] serde_norway::Error),
+    /// YAML/JSON parsing failed. Only the numeric position is retained.
+    #[error("YAML parse error{0}")]
+    Yaml(String),
 
     /// JSON parsing or formatting error.
     #[error("JSON error: {0}")]
@@ -84,4 +84,14 @@ pub enum CliError {
         /// Public ConnectRPC status code.
         message: String,
     },
+}
+
+impl From<serde_norway::Error> for CliError {
+    fn from(err: serde_norway::Error) -> Self {
+        // A parser message or source chain can include keys and values from the document.
+        let position = err
+            .location()
+            .map(|loc| format!(" at line {}, column {}", loc.line(), loc.column()));
+        Self::Yaml(position.unwrap_or_default())
+    }
 }

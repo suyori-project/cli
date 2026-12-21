@@ -15,15 +15,15 @@ POSTGRES = (
 )
 CORE = os.environ.get(
     "CORE_IMAGE",
-    "ghcr.io/suyori-project/core@sha256:3b3874b6bc90764a5cd66e9f5e20ad6457b0fd3c0cd683e53d1e09a0c6ab03e6",
+    "ghcr.io/suyori-project/core@sha256:ae64a8067f898e8342f189e5a0971dc9006b778b1eec2a1ab9bcc1a4f8197f90",
 )
 RUNNER = os.environ.get(
     "RUNNER_IMAGE",
-    "ghcr.io/suyori-project/plugin-runner@sha256:e4347718635842b7a0552da6c280134720deec12a303247fcd9d946d20d6d0c9",
+    "ghcr.io/suyori-project/plugin-runner@sha256:5227c7a3f7ac9daa4941e4ec7429ec023430c81eb9a5a06828b331b673cf556b",
 )
 WEB = os.environ.get(
     "WEB_IMAGE",
-    "ghcr.io/suyori-project/client-web@sha256:00000f0a34ac0d0502ecbd0a5f83f17a8014fb12c66b23c858046c6f03ce1516",
+    "ghcr.io/suyori-project/client-web@sha256:2d14c5e1c1b8bfd1ee21f12ebd67b919f52e44c55e0a625442f1ef269e588262",
 )
 
 
@@ -97,8 +97,15 @@ def prepare(root):
     )
     for name in ("key", "kek"):
         protect(root / "core", name, secrets.token_hex(32))
+    # Only the public fixture goes to the CLI. The key and database mounts stay with Core.
+    policy = (HERE / "server.yaml").read_text() + (
+        "\nranking_profiles:\n  validation_marker:\n    discovery_cache_ttl_seconds: "
+    )
+    protect(root / "core", "config", policy + "100\n")
+    shutil.copyfile(root / "core/config", root / "edge/server.yaml")
+    protect(root / "edge", "invalid.yaml", policy + "100.0\n", mode=0o644)
+    shutil.copyfile(HERE / "runner.yaml", root / "runner/config")
     for name in ("core", "runner"):
-        shutil.copyfile(HERE / ("server.yaml" if name == "core" else "runner.yaml"), root / name / "config")
         # Core and the runner execute as unprivileged users. Only these
         # mounts under a private temporary parent are readable by them.
         (root / name).chmod(0o755)
@@ -204,13 +211,16 @@ class Stack:
             POSTGRES,
             "/bin/sh",
             "-ec",
+            # The entrypoint drops privileges before the server opens its TLS files.
+            # Keep the host mount private and give postgres only the two copies.
             """
-                        cp /run/postgres/server.key /tmp/server.key
-                        chmod 0600 /tmp/server.key
-                        chown postgres:postgres /tmp/server.key
-                        exec docker-entrypoint.sh postgres -c ssl=on \
-                          -c ssl_cert_file=/run/postgres/server.crt -c ssl_key_file=/tmp/server.key
-                    """,
+                umask 077
+                cp /run/postgres/server.key /run/postgres/server.crt /tmp/
+                chmod 0600 /tmp/server.key /tmp/server.crt
+                chown postgres:postgres /tmp/server.key /tmp/server.crt
+                exec docker-entrypoint.sh postgres -c ssl=on \
+                  -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
+            """,
         )
         wait_for(
             lambda: (
