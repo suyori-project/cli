@@ -89,6 +89,12 @@ suyori validate ./catalog.yaml --kind catalog --json
 
 Validation checks YAML or JSON against the embedded [v1 schemas](https://github.com/suyori-project/contracts/tree/main/schemas/v1) and enforces high-availability topology and playback policy rules. Supported kinds are `auto`, `server`, `catalog`, `smart-view` and `shelf`.
 
+Validation errors identify the field or rule without repeating rejected values or unrecognized keys. In a field path, `*` indicates a list item or a map entry. For malformed YAML, check the reported line and column when available.
+
+Roles, profile overrides and client variants must reference defined ranking profiles and delivery policies. Write integer settings without decimal points or exponents.
+
+In a ranking profile, episode size and bitrate limits are inclusive. A minimum cannot exceed its corresponding maximum. Each key in `indexer_budgets` must name a configured plugin with the `indexer` category. A disabled indexer can keep its budget.
+
 ## Development
 
 ```sh
@@ -99,7 +105,7 @@ cargo deny check
 bash tests/container/run.sh
 ```
 
-The wire suite uses Python 3, OpenSSL and Docker. Pass `podman` as the final argument to use Podman. It builds the CLI and routes Public API traffic through a test TLS terminator and the published client-web gateway to Core. A separate TLS listener protects the read-only Ops API. The plugin runner connects to a local test tracker.
+The wire suite uses Python 3, OpenSSL and Docker. Pass `podman` as the final argument to use Podman. It builds the CLI and compares its ranking policy validation with Core at startup. Public API traffic goes through a test TLS terminator and the published client-web gateway to Core. A separate TLS listener protects the read-only Ops API. The plugin runner connects to a local test tracker.
 
 The suite transfers a compressed user archive larger than 2 MiB, checks session expiry during upload, replaces a disposable PostgreSQL volume, and compares the restored export byte for byte. It repeats the import after restarting Core and the gateway. To check a specific release, set `CORE_IMAGE`, `RUNNER_IMAGE` or `WEB_IMAGE` to a full image name with a SHA-256 digest.
 
