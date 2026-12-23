@@ -19,6 +19,10 @@ pub(super) fn check(doc: &Value, errors: &mut Vec<String>) {
     for pointer in [
         "/database/postgres/max_connections",
         "/infrastructure/client_transport/heartbeat_seconds",
+        "/media_relay/ticket_ttl_seconds",
+        "/media_relay/revocation/heartbeat_seconds",
+        "/media_relay/revocation/staleness_window_seconds",
+        "/media_relay/revocation/replay_buffer_size",
         "/identity/session_ttl_seconds",
         "/library_sync/poll_interval_seconds",
         "/metadata/cache_ttl_seconds",
@@ -65,7 +69,12 @@ pub(super) fn check(doc: &Value, errors: &mut Vec<String>) {
     }
     if let Some(policies) = doc["delivery_policies"].as_object() {
         for policy in policies.values() {
-            for field in ["max_concurrent_transforms", "max_video_bitrate_kbps"] {
+            for field in [
+                "max_concurrent_transforms",
+                "max_video_bitrate_kbps",
+                "max_failover_attempts",
+                "resolution_deadline_ms",
+            ] {
                 unsigned(
                     &policy[field],
                     &format!("delivery_policies[*].{field}"),
