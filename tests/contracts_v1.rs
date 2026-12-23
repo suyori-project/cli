@@ -115,3 +115,69 @@ fn vendored_export_record_schema_compiles_under_draft_2020_12() {
     });
     assert!(!validator.is_valid(&invalid_prefs));
 }
+
+#[test]
+fn validates_v1_1_media_relay_failover_and_numbering_fields() {
+    let mut root_relative = base_server_config();
+    root_relative["media_relay"] = json!({
+        "public_base_url": "/media",
+        "control_endpoint": "http://127.0.0.1:9091",
+        "control_listen": "0.0.0.0:9091",
+        "control_auth_token_file": "file:///run/secrets/relay-control",
+        "ticket_ttl_seconds": 900,
+        "ticket_signing_key_file": "file:///run/secrets/relay-key",
+        "revocation": {
+            "heartbeat_seconds": 15,
+            "staleness_window_seconds": 60,
+            "replay_buffer_size": 4096,
+            "fail_closed": true
+        }
+    });
+    root_relative["delivery_policies"] = json!({
+        "bounded": {
+            "max_failover_attempts": 3,
+            "resolution_deadline_ms": 15000
+        }
+    });
+    root_relative["metadata"] = json!({
+        "domain_precedence": {
+            "anime": {
+                "numbering": ["meta_primary", "meta_secondary"]
+            }
+        }
+    });
+    let report = validate_str(&root_relative.to_string(), ValidateKind::Server)
+        .expect("valid v1.1.0 media_relay config must pass");
+    assert!(report.valid);
+
+    let mut abs_url = root_relative.clone();
+    abs_url["media_relay"]["public_base_url"] = json!("https://media.example.invalid/media");
+    abs_url["media_relay"]["internal_base_url"] = json!("http://media-relay:8080/media");
+    abs_url["media_relay"]["control_endpoint"] = json!("unix:///run/suyori/relay.sock");
+    assert!(validate_str(&abs_url.to_string(), ValidateKind::Server).is_ok());
+
+    // Reject float notation in media_relay and delivery_policies integer fields.
+    let mut float_ttl = root_relative.clone();
+    float_ttl["media_relay"]["ticket_ttl_seconds"] = json!(900.0);
+    assert!(validate_str(&float_ttl.to_string(), ValidateKind::Server).is_err());
+
+    let mut float_failover = root_relative.clone();
+    float_failover["delivery_policies"]["bounded"]["max_failover_attempts"] = json!(3.0);
+    assert!(validate_str(&float_failover.to_string(), ValidateKind::Server).is_err());
+
+    // Reject missing required field, non-file:// secret, and unknown property.
+    let mut missing_key = root_relative.clone();
+    missing_key["media_relay"]
+        .as_object_mut()
+        .expect("object")
+        .remove("ticket_signing_key_file");
+    assert!(validate_str(&missing_key.to_string(), ValidateKind::Server).is_err());
+
+    let mut bad_secret = root_relative.clone();
+    bad_secret["media_relay"]["ticket_signing_key_file"] = json!("inline-secret");
+    assert!(validate_str(&bad_secret.to_string(), ValidateKind::Server).is_err());
+
+    let mut extra_field = root_relative;
+    extra_field["media_relay"]["unexpected"] = json!(true);
+    assert!(validate_str(&extra_field.to_string(), ValidateKind::Server).is_err());
+}
