@@ -65,11 +65,13 @@ pub(super) fn check(doc: &Value, errors: &mut Vec<String>) {
     }
     if let Some(policies) = doc["delivery_policies"].as_object() {
         for policy in policies.values() {
-            unsigned(
-                &policy["max_concurrent_transforms"],
-                "delivery_policies[*].max_concurrent_transforms",
-                u64::from(u32::MAX),
-            );
+            for field in ["max_concurrent_transforms", "max_video_bitrate_kbps"] {
+                unsigned(
+                    &policy[field],
+                    &format!("delivery_policies[*].{field}"),
+                    u64::from(u32::MAX),
+                );
+            }
         }
     }
     if let Some(profiles) = doc["ranking_profiles"].as_object() {
